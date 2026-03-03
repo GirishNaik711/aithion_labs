@@ -1,0 +1,225 @@
+  Phase 2 Implementation Report — Multi-Source / Multi-Speaker Workflow
+   Overview                                                                                                
+
+  The platform previously handled one SourceVideo per Project, processed through a single 13-stage        
+  pipeline. Phase 2 introduces RecordingSession as a new first-class entity that groups 2–N source videos 
+  and generates per-speaker crop variants (vertical + square) for every approved clip — without any       
+  additional AI inference.
+
+  ---
+  What Changed and How
+
+  1. New Data Model: RecordingSession
+
+  File: backend/models/recording_session.py
+
+  A new SQLAlchemy table recording_sessions with:
+  - session_type: "single" | "multi_cam" | "zoom_gallery"
+  - status: "pending" → "processing" → "complete" | "failed"
+  - speaker_count, name, timestamps
+
+  Cascade behavior: deleting a session does not delete source videos or their workflows — those remain    
+  fully intact.
+
+  Two existing models gained new nullable columns (added via idempotent ALTER TABLE in database.py so     
+  existing databases are not broken):
+
+  ┌─────────────┬───────────────────────────────────────────────────────────────────┐
+  │    Model    │                            New Columns                            │
+  ├─────────────┼───────────────────────────────────────────────────────────────────┤
+  │ SourceVideo │ session_id, camera_role (speaker_1/wide/combined…), speaker_label │
+  ├─────────────┼───────────────────────────────────────────────────────────────────┤
+  │ Clip        │ session_id, speaker_index                                         │
+  └─────────────┴───────────────────────────────────────────────────────────────────┘
+
+  ---
+  2. Face Detection: Unlimited Speakers
+
+  Files: backend/services/ai/base.py, backend/utils/face_detector.py,
+  backend/services/workflow/processors/detect_faces.py
+
+  Previously, the face detector hard-capped at 2 faces (speaker_a / speaker_b). Now:
+  - _MAX_FACES raised to 20 — all faces above the confidence threshold are returned
+  - FrameFaceDetectionResult gains a speakers: List[FaceLandmarks] field with all N faces sorted
+  left→right
+  - speaker_a and speaker_b remain populated for full backward compatibility with the existing render     
+  pipeline
+
+  Each sample in face_data.json now contains an additional "speakers" list alongside the existing
+  speaker_a/speaker_b keys:
+  {
+    "timestamp": 12.0,
+    "speaker_a": { "nose_tip_x": 480, ... },
+    "speaker_b": { "nose_tip_x": 1100, ... },
+    "speakers": [
+      { "speaker_index": 1, "nose_tip_x": 480, "eye_mid_y": 210, ... },
+      { "speaker_index": 2, "nose_tip_x": 1100, "eye_mid_y": 225, ... },
+      { "speaker_index": 3, "nose_tip_x": 1600, "eye_mid_y": 200, ... }
+    ]
+  }
+  The existing render_variants.py reads only speaker_a/speaker_b and is completely unaffected.
+
+  ---
+  3. New API: POST/GET /api/recording-sessions
+
+  File: backend/api/recording_sessions.py (registered as the 7th router)
+
+  Method: POST
+  Endpoint: /api/recording-sessions
+  Purpose: Create a new session
+  ────────────────────────────────────────
+  Method: GET
+  Endpoint: /api/recording-sessions/{id}
+  Purpose: Fetch session + all source videos
+  ────────────────────────────────────────
+  Method: GET
+  Endpoint: /api/projects/{id}/recording-sessions
+  Purpose: List sessions for a project
+  ────────────────────────────────────────
+  Method: POST
+  Endpoint: /api/recording-sessions/{id}/videos
+  Purpose: Upload a video into the session; auto-starts its workflow
+  ────────────────────────────────────────
+  Method: POST
+  Endpoint: /api/recording-sessions/{id}/start
+  Purpose: Validate readiness, trigger coordinator
+  ────────────────────────────────────────
+  Method: GET
+  Endpoint: /api/recording-sessions/{id}/clips
+  Purpose: Clips grouped by speaker_index
+  ────────────────────────────────────────
+  Method: POST
+  Endpoint: /api/recording-sessions/{id}/export
+  Purpose: Generate + download session FCPXML
+
+  The /videos upload endpoint mirrors the existing single-video upload exactly — same FileManager save,   
+  same WorkflowEngine.create_workflow(), same start_workflow_background() — and additionally sets
+  session_id, camera_role, and speaker_label on the created SourceVideo.
+
+  The /start endpoint validates that all source videos have reached REVIEW_OUTPUT or COMPLETE before      
+  proceeding. Any video still processing blocks the call with a descriptive 400 error.
+
+  ---
+  4. Session Coordinator: The New Processing Engine
+
+  File: backend/services/workflow/session_coordinator.py
+
+  This is a standalone async service (not a registered @processor) called after all individual video      
+  workflows are done. It dispatches to one of two modes:
+
+  multi_cam mode
+
+  Master video (wide/combined role, or earliest upload)
+      └─ Face data JSON loaded from master
+      └─ Approved clips from master video
+
+  For each speaker camera (camera_role = "speaker_1", "speaker_2"…):
+      For each approved master clip:
+          1. Find face position in speaker camera at clip.start_time
+             → _get_face_at_time(samples, speaker_index=1, timestamp)
+                (dedicated camera → primary face is always index 1)
+          2. calculate_crop(source_w, source_h, 1080, 1920, face_x, eye_y)  → vertical
+             calculate_crop(source_w, source_h, 1080, 1080, face_x, eye_y)  → square
+          3. VideoOperations().crop_and_scale(..., start=clip.start_time, duration=clip.duration)
+             → single FFmpeg pass, no pre-cut step
+          4. Create ClipVariant records:
+             variant_type = "speaker_1_vertical" / "speaker_1_square"
+      db.commit() after each camera
+
+  zoom_gallery mode
+
+  Single Zoom recording video
+      └─ Face data JSON loaded
+
+  Discover unique speaker_indices from all samples' "speakers" lists
+
+  For each approved clip × each speaker_index:
+      1. Collect face samples in window [clip.start - 2s, clip.end + 2s]
+         → median nose_tip_x, eye_mid_y for that speaker_index
+      2. calculate_crop → vertical + square
+      3. crop_and_scale(..., start=clip.start_time, duration=clip.duration)
+      4. Create ClipVariant records
+  db.commit() after each clip
+
+  Both modes use the existing calculate_crop() + VideoOperations.crop_and_scale() stack — no direct       
+  subprocess.run(), no AI calls, no CreditMonitor.
+
+  ---
+  5. Background Execution
+
+  File: backend/services/workflow/background.py
+
+  start_session_coordinator_background() follows the exact same asyncio.new_event_loop() +
+  loop.run_until_complete() pattern used for the existing workflow runner — required for Windows
+  compatibility. The import of session_coordinator is deferred inside the worker function to avoid        
+  circular imports.
+
+  ---
+  6. Session FCPXML Export
+
+  File: backend/services/export/timeline_builder.py
+
+  New generate_session_fcpxml(session_id, output_path) method:
+  1. Queries all ClipVariant records via ClipVariant → Clip → SourceVideo.session_id
+  2. Groups by variant_type
+  3. Orders tracks: standard variants first (full_frame, vertical, square, speaker_a, speaker_b…), then   
+  dynamic speaker tracks (speaker_1_vertical, speaker_1_square, speaker_2_vertical…) sorted alphabetically
+  4. Calls the existing FCPXMLGenerator.generate() — output is FCPXML v1.11 ready for DaVinci Resolve     
+
+  The existing build_tracks() / generate_fcpxml() are untouched.
+
+  ---
+  7. Frontend
+
+  New page: frontend/src/pages/SessionPage.jsx — route /sessions/:sessionId
+
+  Section: Header
+  Behavior: Name, type badge, speaker count, color-coded status chip
+  ────────────────────────────────────────
+  Section: Source Videos list
+  Behavior: Each video shows filename, camera_role badge, workflow stage; links to /videos/:id
+  ────────────────────────────────────────
+  Section: Add Video form
+  Behavior: File picker, camera_role select (speaker_1–4, wide, combined), optional speaker label, Upload 
+    button
+  ────────────────────────────────────────
+  Section: Start Processing button
+  Behavior: Appears only when all source videos are at REVIEW_OUTPUT/COMPLETE and session is pending      
+  ────────────────────────────────────────
+  Section: Clips by Speaker
+  Behavior: Visible when status === 'complete'; grouped by speaker key; 5s polling
+  ────────────────────────────────────────
+  Section: Export button
+  Behavior: Opens /api/recording-sessions/{id}/export in new tab — browser downloads the FCPXML
+
+  Session status polling: every 3 seconds while status === 'processing', stops otherwise.
+
+  ProjectPage gains a "New Recording Session" toggle form (name, type, speaker count) and a sessions list 
+  with links to /sessions/:id.
+
+  ---
+  How a Full Session Flows End-to-End
+
+  1. User creates project
+  2. POST /api/recording-sessions  →  session (status: pending)
+  3. POST /api/recording-sessions/{id}/videos (×N)
+     → each video gets its own 13-stage workflow (INGEST → … → REVIEW_OUTPUT)
+     → user reviews transcription, clips, content for each video separately
+  4. All workflows reach REVIEW_OUTPUT or COMPLETE
+  5. POST /api/recording-sessions/{id}/start
+     → validation passes, session.status = "processing"
+     → session coordinator runs in background thread
+     → renders speaker_N_vertical + speaker_N_square for every approved clip × every speaker camera       
+  6. session.status = "complete"
+  7. GET /api/recording-sessions/{id}/clips  →  clips grouped by speaker
+  8. POST /api/recording-sessions/{id}/export  →  session.fcpxml download
+
+  ---
+  One Issue to Be Aware Of
+
+  In SessionPage.jsx, the clips grouping logic reads clip.speaker_label instead of clip.speaker_index (the
+   API returns objects keyed by speaker_1, speaker_2, etc. from the /clips endpoint, but the frontend is  
+  treating the response as a flat array). The backend returns {"speaker_1": [...], "speaker_2": [...]} —  
+  the frontend should iterate Object.entries(clips) directly rather than iterating an array. This is a    
+  minor bug in the frontend clips display section that would need a one-line fix to clipsBySpeaker        
+  grouping logic. Everything else is correct.

@@ -1,0 +1,30 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(setx:*)",
+      "Bash(python -m pytest:*)",
+      "Bash(.venvScriptspython.exe -m pytest tests/test_workflow_stages.py tests/test_workflow_engine.py -v)",
+      "Bash(\".\\\\venv\\\\Scripts\\\\python.exe\" -m pytest tests/test_workflow_stages.py tests/test_workflow_engine.py -v)",
+      "Bash(\".\\\\venv\\\\Scripts\\\\pip.exe\" install pytest)",
+      "Bash(.venvScriptspython.exe -m pytest:*)",
+      "Bash(powershell.exe:*)",
+      "Bash(\"C:\\\\Users\\\\girun\\\\OneDrive\\\\Desktop\\\\Aithon Labs\\\\venv\\\\Scripts\\\\python.exe\" -m pytest:*)",
+      "Bash(\"C:\\\\Users\\\\girun\\\\OneDrive\\\\Desktop\\\\Aithon Labs\\\\venv\\\\Scripts\\\\python.exe\" -c \"\nfrom fastapi.testclient import TestClient\nfrom sqlalchemy import create_engine, event, text\nfrom sqlalchemy.orm import sessionmaker\nfrom backend.database import Base, get_db\nfrom backend.main import app\nimport backend.models\n\nengine = create_engine\\(''sqlite:///:memory:'', connect_args={''check_same_thread'': False}\\)\n@event.listens_for\\(engine, ''connect''\\)\ndef _set_pragma\\(dbapi_conn, conn_rec\\):\n    c = dbapi_conn.cursor\\(\\)\n    c.execute\\(''PRAGMA foreign_keys=ON''\\)\n    c.close\\(\\)\nBase.metadata.create_all\\(bind=engine\\)\nSession = sessionmaker\\(bind=engine\\)\nsession = Session\\(\\)\n\n# Check tables exist\ntables = session.execute\\(text\\(\"\"SELECT name FROM sqlite_master WHERE type=''table''\"\"\\)\\).fetchall\\(\\)\nprint\\(''Tables in test DB:'', [t[0] for t in tables]\\)\n\ndef override\\(\\):\n    yield session\n\napp.dependency_overrides[get_db] = override\nwith TestClient\\(app\\) as c:\n    r = c.get\\(''/api/brands''\\)\n    print\\(''Status:'', r.status_code\\)\n    print\\(''Body:'', r.json\\(\\)\\)\napp.dependency_overrides.clear\\(\\)\nsession.close\\(\\)\n\")",
+      "Bash(\"C:\\\\Users\\\\girun\\\\OneDrive\\\\Desktop\\\\Aithon Labs\\\\venv\\\\Scripts\\\\python.exe\" -m pytest \"C:\\\\Users\\\\girun\\\\OneDrive\\\\Desktop\\\\Aithon Labs\\\\tests\\\\test_smoke.py::test_brands_list_empty\" -v --tb=long)",
+      "Bash(\"C:\\\\Users\\\\girun\\\\OneDrive\\\\Desktop\\\\Aithon Labs\\\\venv\\\\Scripts\\\\python.exe\" -m pytest \"C:\\\\Users\\\\girun\\\\OneDrive\\\\Desktop\\\\Aithon Labs\\\\tests\" -v --tb=short)",
+      "Bash(\"C:\\\\Users\\\\girun\\\\OneDrive\\\\Desktop\\\\Aithon Labs\\\\venv\\\\Scripts\\\\python.exe\" -m pytest \"C:\\\\Users\\\\girun\\\\OneDrive\\\\Desktop\\\\Aithon Labs\\\\tests\" --collect-only -q)",
+      "Bash(\"C:\\\\Users\\\\girun\\\\OneDrive\\\\Desktop\\\\Aithon Labs\\\\venv\\\\Scripts\\\\python.exe\" -m pytest \"C:\\\\Users\\\\girun\\\\OneDrive\\\\Desktop\\\\Aithon Labs\\\\tests\" -v -W all)",
+      "Bash(\"C:\\\\Users\\\\girun\\\\OneDrive\\\\Desktop\\\\Aithon Labs\\\\venv\\\\Scripts\\\\python.exe\" -m pytest \"C:\\\\Users\\\\girun\\\\OneDrive\\\\Desktop\\\\Aithon Labs\\\\tests\" -q -W all)",
+      "Bash(npm run lint:*)",
+      "Bash(ls:*)",
+      "Bash(npx vite build)",
+      "Bash(cd:*)",
+      "Bash(sqlite3:*)",
+      "Bash(python -c:*)",
+      "Bash(cd \"/c/Users/girun/OneDrive/Desktop/Aithon Labs\" && ./venv/Scripts/python.exe -m pytest tests/test_grid_inference.py -v 2>&1)",
+      "Bash(cd \"/c/Users/girun/OneDrive/Desktop/Aithon Labs\" && ./venv/Scripts/python.exe -m pytest tests/ -v 2>&1)",
+      "Bash(head:*)",
+      "Bash(find:*)"
+    ]
+  }
+}

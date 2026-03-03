@@ -1,0 +1,55 @@
+# Current State: Face Detection & Rendering (2026-02-23)
+
+This document summarizes the current capabilities, resolved issues, and remaining gaps in the Aithon face detection and video rendering pipeline.
+
+## Core Capabilities
+
+### 1. Robust Speaker Detection (2-Speaker)
+The pipeline is highly optimized for standard 2-person interviews/podcasts:
+- **Leftmost/Rightmost Assignment**: `speaker_a` is always the leftmost face (`faces[0]`), and `speaker_b` is always the rightmost (`faces[-1]`).
+- **Separation Validation**: `_validate_speaker_b` enforces `MIN_SPEAKER_SEPARATION_RATIO = 0.20` to ignore false positives (paintings, reflections) near Speaker A.
+- **Defensive Rendering**: If detection data is suspect, `render_variants.py` uses a proximity guard (15% threshold) and falls back to a 75% frame-width estimate for Speaker B.
+
+### 2. N-Speaker Mode (Zoom Gallery) — RESOLVED
+The system now natively supports videos with 3+ speakers (e.g., Zoom grids) when the `is_multi_speaker` flag is set on the `SourceVideo`:
+- **Grid Inference**: `backend/utils/grid_inference.py` automatically detects grid layouts (e.g., 2x2, 3x3) based on speaker positions.
+- **Tile-Scoped Cropping**: For N-speaker grids, the renderer uses `tile_bounds` to calculate crops scoped to each speaker's specific grid cell.
+- **Per-Speaker Variants**: Generates `speaker_N_vertical` and `speaker_N_square` variants for EVERY detected speaker in the summary.
+- **Sub-folder Organization**: Variants are stored in `speaker_{index}/` sub-folders within the clip version directory.
+
+### 3. Dynamic Segmented Rendering
+- **Per-Shot Optimization**: The pipeline splits clips into segments based on face-position stability (`JUMP_THRESHOLD_RATIO = 0.20`).
+- **Camera Cut Support**: When a video cuts between speakers or layouts, the vertical/square crop windows recenter automatically.
+- **Extended Support**: Segmented rendering now applies to `full_frame`, `vertical`, `square`, `speaker_a/b`, and `square_a/b`.
+
+### 4. Recording Session Coordination
+- **Session Types**: Supports `multi_cam` (multiple distinct files per speaker) and `zoom_gallery` (single file with multiple speakers).
+- **Coordinator**: `session_coordinator.py` runs after individual workflows to generate cross-speaker variants and multi-cam syncs.
+
+---
+
+## Resolved Issues
+
+- **Speaker B False Positives**: Resolved by switching from `faces[1]` to `faces[-1]` and adding separation validation.
+- **Missing Speaker B Variants**: Resolved by fixing the `speakers_detected` data flow in `recommend_clips.py`.
+- **4-Person Zoom Gaps**: Resolved via the new "N-speaker mode" and grid inference logic.
+- **Caption Font Scaling**: Captions now use scaled font sizes based on the crop height to maintain a consistent aesthetic across different aspect ratios.
+
+---
+
+## Remaining Gaps
+
+- **Identity Tracking**: Speaker indices are currently based on left-to-right position per frame. If participants in a Zoom call move tiles, their "speaker index" may change.
+- **YOLO Reliability**: The `yolov8n-face` model (conf=0.40) can occasionally miss faces in low-contrast or unusual lighting. No secondary "fallback" detection model is currently implemented.
+- **Midpoint Logic for Grids**: For the `vertical` and `square` (combined) variants in a grid, the system uses the midpoint of the leftmost and rightmost speakers. For large grids (e.g., 3x3), this may not be the ideal visual center.
+
+---
+
+## Relevant Files
+
+- `backend/services/workflow/processors/detect_faces.py`: Face detection and segment analysis.
+- `backend/services/workflow/processors/render_variants.py`: Main rendering engine with N-speaker and segmented support.
+- `backend/utils/face_detector.py`: YOLOv8n ONNX inference.
+- `backend/utils/grid_inference.py`: Zoom grid detection logic.
+- `backend/services/workflow/session_coordinator.py`: Multi-source and gallery session handling.
+- `backend/utils/crop_calculator.py`: Core math for crop windows.

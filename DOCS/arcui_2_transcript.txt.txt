@@ -1,0 +1,9 @@
+So let's say there are three speakers, shots of them based on the clip 
+timeline that has been selected,rregardless of them speaking or not. So in a folder, we would have
+three folders together, where the speaker one folder, where we're just showcasing the active and 
+inactive clips based on the timeline, regardless of if it's them who is speaking or not. 
+
+Then we have speaker two, where we are showcasing their active and inactive clip, regardless of, you know, if they're 
+speaking or not, but in that, in clip timeline and everything.
+
+And then folder three, we have similar for each clip thing, there'll be speaker-specific folders as well.

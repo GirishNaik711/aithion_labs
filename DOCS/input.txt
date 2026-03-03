@@ -1,0 +1,72 @@
+ Summary: Smart Speaker Crop Centering Implementation                                                                     
+  Problem                                                                                                               
+  
+  The video crop variants had three root-cause issues:                                                                    1. detect_faces.py used GPT-4o Vision — single primary_face_center bounding box point, no per-speaker tracking, API   
+  cost
+  2. crop_calculator.py centered on bounding box midpoint — no headroom rule, face cut off in portrait crops
+  3. render_variants.py had no eye-position data — couldn't do proper vertical anchoring
+
+  ---
+  What Was Built
+
+  backend/utils/face_detector.py (new file)
+  - Uses onnxruntime-cpu + opencv-python (already in requirements) — no new deps, safe for PyInstaller .exe packaging   
+  - Loads backend/ai_models/yolov8n-face.onnx (YOLOv8n-face model, user-provided)
+  - Auto-detects output format from feature dimension: >=20 = 5 keypoints with scores, >=15 = 5 keypoints without       
+  scores, <15 = bbox-only (estimates eye position from bbox proportions)
+  - Letterbox preprocessing, CPU NMS, coordinate unpadding — pure numpy/cv2
+  - Returns FrameFaceDetectionResult with speaker_a (leftmost face) and speaker_b (rightmost face), each having
+  nose_tip_x, eye_mid_x, eye_mid_y, bbox_center_x/y, confidence
+  - ONNX session cached after first load
+
+  backend/utils/crop_calculator.py (modified)
+  - Added eye_mid_y: Optional[float] = None and headroom_ratio: float = 0.30 parameters
+  - Eye anchoring logic: when eye_mid_y is provided AND crop_height < source_height, sets crop_y = eye_mid_y - 0.30 *   
+  crop_height (places eyes 30% from top of crop window)
+  - For standard 1920×1080 landscape → portrait crops, crop_height == source_height so vertical panning has no room     
+  anyway — the main improvement is horizontal centering via nose_tip_x instead of bbox center
+  - All existing call signatures unchanged (fully backward compatible)
+
+  backend/services/workflow/processors/detect_faces.py (rewritten)
+  - Replaced GPT-4o Vision API call with detect_faces_in_frame() from face_detector.py
+  - No more credit logging (no API call)
+  - Samples 4 frames at 10/30/50/70% of video duration, runs ONNX inference on each
+  - Median-aggregates coordinates across samples for stability
+  - Writes new JSON schema to metadata/{video_id}_faces.json:
+  {
+    "samples": [{"timestamp": 12.4, "speakers_count": 2, "speaker_a": {...}, "speaker_b": {...}}],
+    "summary": {
+      "speakers_count": 2,
+      "speaker_a_nose_x": 480, "speaker_a_eye_y": 265,
+      "speaker_b_nose_x": 1440, "speaker_b_eye_y": 270,
+      "midpoint_x": 960, "midpoint_eye_y": 267
+    }
+  }
+
+  backend/services/workflow/processors/render_variants.py (modified)
+  - _load_face_data() now returns a dict; transparently handles legacy list format from old GPT-4o runs
+  - Replaced _get_face_center() with _get_face_center_and_eye() returning (face_x, face_y, eye_mid_y)
+  - Per-variant coordinate lookup:
+    - speaker_a → summary.speaker_a_nose_x / speaker_a_eye_y
+    - speaker_b → summary.speaker_b_nose_x / speaker_b_eye_y
+    - full_frame, vertical, square → summary.midpoint_x / midpoint_eye_y
+  - Fallback chain: summary → closest sample → frame center
+  - Passes eye_mid_y to calculate_crop()
+
+  scripts/test_crop_pipeline.py (new file)
+  - Completely standalone — no DB, workflow, config, or model imports beyond backend.utils
+  - Usage: python scripts/test_crop_pipeline.py video.mp4 --start 30 --end 90 --output test_output/
+  - Extracts frames, runs face detection, cuts raw clip, renders all 5 variants via direct subprocess FFmpeg calls      
+  - Outputs: raw.mp4, all variant .mp4 files, face_detection.json, crop_report.json
+  - Prints per-variant crop coords, eye_pct, crop_y_pct for visual debugging
+
+  ---
+  Key Design Decisions
+
+  - ONNX over MediaPipe — user plans to package as .exe; onnxruntime-cpu + a single .onnx file bundles cleanly with     
+  PyInstaller; MediaPipe does not
+  - Nose tip for horizontal centering instead of bbox center — more accurate for split-screen two-person frames
+  - Midpoint between speakers for non-speaker-specific variants (full_frame, vertical, square) so neither speaker is cut
+   off
+  - Backward compat — old face JSON (list format from GPT-4o era) still works in render_variants.py; calculate_crop()   
+  existing call sites unchanged

@@ -1,0 +1,7 @@
+What Would Need to Change
+To properly handle Zoom grid recordings in the normal workflow:
+
+Detect grid layout — Add logic to identify when faces are arranged in a grid pattern (consistent NxM positions) vs. a left/right interview layout
+Per-speaker variants for N speakers — Generate speaker_1, speaker_2, ... speaker_N variants using the speakers list data that's already being captured
+Better face_x for vertical/square — For grid layouts, center on the full group rather than just the first two faces
+Auto-trigger zoom_gallery logic — If 3+ speakers are consistently detected, automatically apply the zoom_gallery rendering path without requiring a RecordingSession

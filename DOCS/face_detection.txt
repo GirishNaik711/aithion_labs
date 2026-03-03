@@ -1,0 +1,255 @@
+THE FACE DETECTION & REFRAMING PIPELINE — EXPLAINED
+The Problem Being Solved
+You have a source video — say a podcast or interview shot in 16:9 horizontal (1920x1080). The speaker could be sitting anywhere in the frame — left side, right side, center. You want to create a vertical clip (1080x1920) for social media, but you need the speaker's face centered in that vertical crop, not cut off awkwardly.
+The system needs to:
+
+Figure out WHERE the speaker's face is in the frame
+Calculate the correct crop rectangle to center that face in the new aspect ratio
+Execute the crop and scale operation via FFmpeg
+
+
+STEP 1: EXTRACT A REPRESENTATIVE FRAME
+Before detecting faces, you need a still image from the video clip.
+What happens:
+
+For each AI-identified clip segment (say, 00:15 to 00:45 in the source video), the system extracts a thumbnail frame
+Typically extracted from the middle of the clip (e.g., at 00:30) to get a representative shot
+Uses NCA toolkit's thumbnail extraction or direct FFmpeg command
+
+NCA/FFmpeg operation:
+ffmpeg -i source_video.mp4 -ss 00:00:30 -vframes 1 frame.jpg
+Output: A single JPG image of that moment in the video
+
+STEP 2: DETECT FACE COORDINATES
+Now you send that frame to a vision model to find where the face is.
+What happens (from the video transcript):
+
+The frame image is sent to Google Cloud Vision API (in their workflow) or OpenAI Vision (in our V1)
+The API analyzes the image and returns facial landmark coordinates — positions of eyes, nose, mouth, eyebrows, face bounding box
+The system extracts the face center point — typically using the nose or mouth center as the anchor
+
+OpenAI Vision approach (our V1):
+python# Send frame to GPT-4o Vision with a structured prompt
+prompt = """
+Analyze this image and return the face detection results as JSON.
+For each face visible, provide:
+- center_x: horizontal center of face in pixels from left edge
+- center_y: vertical center of face in pixels from top edge
+- width: approximate face width in pixels
+- height: approximate face height in pixels
+- confidence: detection confidence 0-1
+
+Return format: {"faces": [{"center_x": 450, "center_y": 320, "width": 180, "height": 220, "confidence": 0.95}]}
+"""
+
+response = openai.chat.completions.create(
+    model="gpt-4o",
+    messages=[{
+        "role": "user",
+        "content": [
+            {"type": "text", "text": prompt},
+            {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{base64_frame}"}}
+        ]
+    }]
+)
+
+# Parse response to get face coordinates
+face_data = json.loads(response.choices[0].message.content)
+primary_face = face_data["faces"][0]
+face_center_x = primary_face["center_x"]  # e.g., 850
+face_center_y = primary_face["center_y"]  # e.g., 540
+From the video transcript — what they stored:
+
+"What you're going to see is all these X and Y coordinates of like the left eye, the right eye, the left of left eyebrow, all of these interesting coordinates of the faces on the video. And then I have a code block here which is going to take out the mouth center."
+
+They extract the mouth center or nose position as the anchor point for cropping. This makes sense because you want the face vertically centered, and the mouth/nose is roughly the visual center of a face.
+Output: face_center_x = 850, face_center_y = 540 (pixel coordinates in the source frame)
+
+STEP 3: CALCULATE CROP RECTANGLE
+Now comes the math. You have:
+
+Source video dimensions: 1920 x 1080
+Target output dimensions: 1080 x 1920 (vertical) or 1080 x 1080 (square)
+Face center position: (850, 540)
+
+You need to calculate a crop rectangle that:
+
+Matches the target aspect ratio
+Centers the face as much as possible
+Stays within the source frame boundaries
+
+The Algorithm:
+pythondef calculate_crop(
+    source_width: int,      # 1920
+    source_height: int,     # 1080
+    target_width: int,      # 1080 (for vertical)
+    target_height: int,     # 1920 (for vertical)
+    face_center_x: int,     # 850
+    face_center_y: int      # 540
+):
+    # Step A: Determine target aspect ratio
+    target_aspect = target_width / target_height  # 1080/1920 = 0.5625 (9:16)
+    
+    # Step B: Find the largest crop rectangle that fits in source AND matches target aspect
+    # Compare source aspect to target aspect to find the limiting dimension
+    
+    source_aspect = source_width / source_height  # 1920/1080 = 1.78 (16:9)
+    
+    if source_aspect > target_aspect:
+        # Source is WIDER than target — height is the limiting factor
+        # We use full height, calculate width from aspect ratio
+        crop_height = source_height  # 1080
+        crop_width = int(crop_height * target_aspect)  # 1080 * 0.5625 = 607
+    else:
+        # Source is TALLER than target — width is the limiting factor
+        crop_width = source_width
+        crop_height = int(crop_width / target_aspect)
+    
+    # Step C: Position the crop rectangle centered on the face
+    # Ideal position: face at the center of the crop
+    ideal_crop_x = face_center_x - (crop_width // 2)   # 850 - 303 = 547
+    ideal_crop_y = face_center_y - (crop_height // 2)  # 540 - 540 = 0
+    
+    # Step D: Clamp to boundaries (can't crop outside the frame)
+    crop_x = max(0, min(ideal_crop_x, source_width - crop_width))
+    # crop_x = max(0, min(547, 1920 - 607)) = max(0, min(547, 1313)) = 547
+    
+    crop_y = max(0, min(ideal_crop_y, source_height - crop_height))
+    # crop_y = max(0, min(0, 1080 - 1080)) = max(0, min(0, 0)) = 0
+    
+    return {
+        "crop_x": crop_x,           # 547 (start X position)
+        "crop_y": crop_y,           # 0 (start Y position)
+        "crop_width": crop_width,   # 607 (width to extract)
+        "crop_height": crop_height, # 1080 (height to extract)
+        "output_width": target_width,   # 1080 (final output width)
+        "output_height": target_height  # 1920 (final output height)
+    }
+```
+
+**Visual representation:**
+```
+Source frame (1920 x 1080):
+┌────────────────────────────────────────────────────────────────┐
+│                                                                │
+│                    ┌─────────┐                                 │
+│                    │  CROP   │                                 │
+│                    │  607px  │                                 │
+│                    │         │                                 │
+│                    │  [FACE] │ <- face_center at (850, 540)    │
+│                    │         │                                 │
+│                    │         │                                 │
+│                    └─────────┘                                 │
+│                    ↑                                           │
+│               crop starts at x=547                             │
+└────────────────────────────────────────────────────────────────┘
+
+Extracted crop (607 x 1080) gets SCALED UP to output (1080 x 1920)
+
+STEP 4: EXECUTE CROP AND SCALE VIA NCA/FFMPEG
+Now the calculated parameters are passed to FFmpeg to actually cut and resize the video.
+NCA Toolkit / FFmpeg operation:
+python# Using NCA's video operations (which wrap FFmpeg)
+ffmpeg_command = [
+    "ffmpeg",
+    "-i", input_video_path,
+    "-vf", f"crop={crop_width}:{crop_height}:{crop_x}:{crop_y},scale={output_width}:{output_height}",
+    "-ss", str(start_time),
+    "-to", str(end_time),
+    "-c:v", "libx264",
+    "-c:a", "aac",
+    output_video_path
+]
+
+# Example with our calculated values:
+# -vf "crop=607:1080:547:0,scale=1080:1920"
+```
+
+**What this does:**
+1. `crop=607:1080:547:0` — Extract a 607x1080 rectangle starting at position (547, 0)
+2. `scale=1080:1920` — Scale that extracted rectangle up to 1080x1920
+3. `-ss` and `-to` — Only process the clip segment (not the whole video)
+
+**Output:** A vertical video (1080x1920) with the speaker's face centered
+
+---
+
+### STEP 5: MULTI-VARIANT GENERATION
+
+For each clip, this process runs multiple times with different target dimensions:
+
+| Variant | Target Dimensions | What It Does |
+|---------|-------------------|--------------|
+| full_frame | 1920 x 1080 | No crop, original framing |
+| speaker_a | 1080 x 1920 | Vertical crop centered on Speaker A |
+| speaker_b | 1080 x 1920 | Vertical crop centered on Speaker B (if detected) |
+| square | 1080 x 1080 | Square crop centered on primary speaker |
+
+**Multi-speaker handling:**
+
+If vision detects two faces, you get two sets of coordinates:
+- Speaker A: (400, 500)
+- Speaker B: (1500, 520)
+
+Run the crop calculation separately for each → two different crop rectangles → two separate vertical video variants.
+
+---
+
+### STEP 6: FCPXML TRACK STACKING
+
+All these variants become separate tracks in the FCPXML:
+```
+DaVinci Timeline:
+├── Track 1: Clip 01 - Full Frame (16:9)
+├── Track 2: Clip 01 - Speaker A Vertical (9:16, cropped left)
+├── Track 3: Clip 01 - Speaker B Vertical (9:16, cropped right)
+├── Track 4: Clip 01 - Square (1:1)
+```
+
+The editor opens DaVinci, sees all options stacked, toggles visibility to pick the best framing, and can drop stock footage into the empty space on square crops.
+
+---
+
+### SUMMARY FLOW
+```
+Source Video
+     │
+     ▼
+┌─────────────────────────────┐
+│ 1. Extract frame (FFmpeg)   │
+└─────────────────────────────┘
+     │
+     ▼
+┌─────────────────────────────┐
+│ 2. Detect faces (OpenAI     │
+│    Vision / GPT-4o)         │
+│    → Returns (x, y) coords  │
+└─────────────────────────────┘
+     │
+     ▼
+┌─────────────────────────────┐
+│ 3. Calculate crop rectangle │
+│    (Python math)            │
+│    → crop_x, crop_y,        │
+│      crop_w, crop_h         │
+└─────────────────────────────┘
+     │
+     ▼
+┌─────────────────────────────┐
+│ 4. Execute crop+scale       │
+│    (NCA Toolkit / FFmpeg)   │
+│    → Rendered clip variant  │
+└─────────────────────────────┘
+     │
+     ▼
+┌─────────────────────────────┐
+│ 5. Repeat for each variant  │
+│    (vertical, square, etc.) │
+└─────────────────────────────┘
+     │
+     ▼
+┌─────────────────────────────┐
+│ 6. Generate FCPXML with     │
+│    all variants as stacked  │
+│    tracks                   │
+└─────────────────────────────┘

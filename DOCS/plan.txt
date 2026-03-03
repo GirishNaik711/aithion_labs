@@ -1,0 +1,342 @@
+N-Speaker Crop Bug — Root Cause & Fix Plan
+The Problem
+
+When rendering speaker_1_square for a 6-person Zoom call, the output shows all 6 speakers instead of just speaker 1.
+The same issue occurs with vertical variants.
+
+Root Cause (with math)
+
+The bug is in how _render_single_variant() calculates crop coordinates for per-speaker variants.
+
+Call Chain
+_get_speaker_n_face_coords(face_data, speaker_index=1, source_w=1920, source_h=1080)
+  → returns (nose_x=~480, face_y=None, eye_y=~180)
+
+calculate_crop(
+    source_width=1920,
+    source_height=1080,
+    target_width=1080,
+    target_height=1080,  # square
+    face_x=480
+)
+Inside calculate_crop() for 1:1 crop
+target_aspect = 1080/1080 = 1.0
+source_aspect = 1920/1080 = 1.78
+
+Since target_aspect < source_aspect → “target is taller” branch:
+
+crop_height = source_height = 1080   ← THIS IS THE BUG
+crop_width  = int(1080 * 1.0) = 1080
+Result
+
+A 1080×1080 crop window from the full 1920×1080 frame.
+
+For a 2-column × 3-row Zoom grid:
+
+Each tile ≈ 960×360
+
+A 1080px tall crop spans the entire frame height (all 3 rows)
+
+All 6 speakers are captured
+
+Fundamental Issue
+
+calculate_crop() was designed for 2-speaker videos where one speaker occupies roughly half the frame width.
+
+It treats the entire frame as the source region.
+
+For N-speaker Zoom grids:
+
+Each speaker lives inside a small tile (e.g., 960×360)
+
+Cropping must happen within that tile
+
+Not within the full frame
+
+The Fix — Two-Stage Crop
+Concept
+
+Replace the single-stage full-frame crop with a two-stage crop:
+
+Stage 1 — Tile Extraction
+
+Infer each speaker’s Zoom tile boundaries from the grid layout.
+
+Stage 2 — Aspect Ratio Crop
+
+Run calculate_crop() using tile dimensions as the source.
+
+Example: 6-Person Zoom Call
+
+Frame: 1920×1080
+Grid: 2 columns × 3 rows
+
+Speaker	Tile Bounds (x, y, w, h)
+1 (Erin Carter, top-left)	(0, 0, 960, 360)
+2 (St. James Justin, top-right)	(960, 0, 960, 360)
+3 (Weidman Nicole, mid-left)	(0, 360, 960, 360)
+4 (Boyles Gavin, mid-right)	(960, 360, 960, 360)
+5 (Steven May, bot-left)	(0, 720, 960, 360)
+6 (Jonathan Harris, bot-right)	(960, 720, 960, 360)
+Example: speaker_1_square
+Stage 1
+
+Crop tile:
+
+(0, 0, 960, 360)
+
+Result: 960×360 image of ONLY Erin Carter.
+
+Stage 2
+calculate_crop(
+    960, 360,
+    1080, 1080,
+    face_x=480_relative,
+    eye_mid_y=180_relative
+)
+
+Result:
+
+crop_height = 360
+crop_width  = 360
+
+A 360×360 patch centered on her face.
+
+Scaled to 1080×1080 → clean single-person square.
+
+Example: speaker_1_vertical
+Stage 1
+
+Same tile extraction → 960×360
+
+Stage 2
+calculate_crop(960, 360, 1080, 1920)
+
+Result:
+
+crop_height = 360
+crop_width  = 202
+
+Scaled to 1080×1920 output.
+
+Implementation Details
+1. Grid Layout Inference
+
+File: detect_faces.py
+
+Add:
+
+def _infer_grid_layout(speakers: list, source_w: int, source_h: int) -> dict:
+    """
+    Infer the Zoom grid layout (rows, cols) from face positions.
+    Returns: {"cols": int, "rows": int, "tile_w": float, "tile_h": float}
+    """
+    n = len(speakers)
+    if n <= 0:
+        return {"cols": 1, "rows": 1, "tile_w": source_w, "tile_h": source_h}
+
+    xs = sorted([sp["nose_x"] for sp in speakers])
+    ys = sorted([sp["nose_y"] for sp in speakers])
+
+    col_threshold = source_w * 0.15
+    cols = 1
+    last_x = xs[0]
+    for x in xs[1:]:
+        if x - last_x > col_threshold:
+            cols += 1
+            last_x = x
+
+    row_threshold = source_h * 0.15
+    rows = 1
+    last_y = ys[0]
+    for y in ys[1:]:
+        if y - last_y > row_threshold:
+            rows += 1
+            last_y = y
+
+    return {
+        "cols": cols,
+        "rows": rows,
+        "tile_w": source_w / cols,
+        "tile_h": source_h / rows,
+    }
+2. Store Tile Bounds per Speaker
+
+Inside _build_per_speaker_summary():
+
+grid = _infer_grid_layout(result, source_w, source_h)
+
+for sp in result:
+    col = int(sp["nose_x"] // grid["tile_w"])
+    row = int(sp["nose_y"] // grid["tile_h"])
+
+    sp["tile_x"] = col * grid["tile_w"]
+    sp["tile_y"] = row * grid["tile_h"]
+    sp["tile_w"] = grid["tile_w"]
+    sp["tile_h"] = grid["tile_h"]
+
+    sp["tile_relative_nose_x"] = sp["nose_x"] - sp["tile_x"]
+    sp["tile_relative_nose_y"] = sp["nose_y"] - sp["tile_y"]
+    sp["tile_relative_eye_y"] = (
+        sp["eye_y"] - sp["tile_y"]
+        if sp.get("eye_y") else None
+    )
+Resulting JSON
+{
+  "speakers": [
+    {
+      "index": 1,
+      "nose_x": 480,
+      "nose_y": 180,
+      "eye_y": 160,
+      "tile_x": 0,
+      "tile_y": 0,
+      "tile_w": 960,
+      "tile_h": 360,
+      "tile_relative_nose_x": 480,
+      "tile_relative_nose_y": 180,
+      "tile_relative_eye_y": 160
+    }
+  ],
+  "grid": {
+    "cols": 2,
+    "rows": 3,
+    "tile_w": 960,
+    "tile_h": 360
+  }
+}
+
+
+3. Two-Stage Crop in render_variants.py
+Replace N-speaker block
+tile_bounds, tile_face_coords = _get_speaker_tile_and_coords(
+    face_data, speaker_idx, source_w, source_h
+)
+
+await _render_single_variant(
+    raw_clip_path,
+    speaker_folder,
+    variant_type,
+    target_w,
+    target_h,
+    face_data,
+    clip,
+    source_w,
+    source_h,
+    use_nca,
+    clip_srt_path,
+    db,
+    version,
+    tile_bounds=tile_bounds,
+    override_face_coords=tile_face_coords,
+)
+New Helper
+def _get_speaker_tile_and_coords(face_data, speaker_index, source_w, source_h):
+    summary = face_data.get("summary", {})
+
+    for sp in summary.get("speakers", []):
+        if sp["index"] == speaker_index:
+            tile_bounds = (
+                int(sp["tile_x"]),
+                int(sp["tile_y"]),
+                int(sp["tile_w"]),
+                int(sp["tile_h"]),
+            )
+
+            face_coords = (
+                sp.get("tile_relative_nose_x"),
+                None,
+                sp.get("tile_relative_eye_y"),
+            )
+
+            return tile_bounds, face_coords
+
+    return (0, 0, source_w, source_h), (source_w/2, source_h/2, None)
+Modify _render_single_variant()
+async def _render_single_variant(
+    ...,
+    override_face_coords=None,
+    tile_bounds=None,
+):
+    if tile_bounds:
+        tile_x, tile_y, tile_w, tile_h = tile_bounds
+        face_x, face_y, eye_mid_y = override_face_coords
+
+        crop = calculate_crop(
+            int(tile_w),
+            int(tile_h),
+            target_w,
+            target_h,
+            face_x,
+            face_y,
+            eye_mid_y=eye_mid_y,
+        )
+
+        crop.crop_x += int(tile_x)
+        crop.crop_y += int(tile_y)
+
+    else:
+        if override_face_coords:
+            face_x, face_y, eye_mid_y = override_face_coords
+        else:
+            face_x, face_y, eye_mid_y = _get_face_center_and_eye(...)
+
+        crop = calculate_crop(
+            source_w,
+            source_h,
+            target_w,
+            target_h,
+            ...
+        )
+
+FFmpeg uses absolute coordinates, so translating:
+
+crop_x + tile_x
+crop_y + tile_y
+
+Produces the correct region in a single FFmpeg operation.
+
+Pass Dimensions to Summary Builder
+
+Update signature:
+
+def _build_per_speaker_summary(samples, speakers_count, source_w, source_h):
+
+Call with:
+
+summary["speakers"] = _build_per_speaker_summary(
+    samples,
+    speakers_count,
+    source_w,
+    source_h
+)
+Files to Modify
+File	Change
+detect_faces.py	Add _infer_grid_layout(). Update _build_per_speaker_summary() to compute tile bounds and tile-relative coords. Store grid in summary.
+render_variants.py	Add tile_bounds param. Replace _get_speaker_n_face_coords() with _get_speaker_tile_and_coords(). Implement two-stage crop logic.
+crop_calculator.py	No changes needed.
+Backward Compatibility
+2-Speaker Mode
+
+No changes.
+tile_bounds defaults to None → original full-frame crop is used.
+
+N-Speaker Mode
+
+Only per-speaker variants use two-stage crop.
+
+Combined:
+
+full_frame
+
+vertical
+
+square
+
+Still crop from full frame (correct behavior).
+
+Verification
+
+After fixing:
+
+speaker_1_square should show ONLY speaker 1 filling the square frame — not all 6 speakers.

@@ -1,0 +1,9 @@
+# Import all processors to trigger registration
+from backend.services.workflow.processors.ingest import process_ingest
+from backend.services.workflow.processors.transcribe import process_transcribe
+from backend.services.workflow.processors.detect_faces import process_detect_faces
+from backend.services.workflow.processors.recommend_clips import process_recommend_clips
+from backend.services.workflow.processors.generate_hooks import process_generate_hooks
+from backend.services.workflow.processors.generate_captions import process_generate_captions
+from backend.services.workflow.processors.render_variants import process_render_variants
+from backend.services.workflow.processors.export import process_export

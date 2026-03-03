@@ -1,0 +1,44 @@
+● Here are targeted searches organized by the specific problem each one addresses:
+
+  Problem 1: Speaker identity across cuts (the biggest unlock)
+
+  active speaker detection audio visual python
+  TalkNet active speaker detection
+  Light-ASD talking face detection
+  audio-visual active speaker detection ONNX inference
+  This is the key one. ASD models correlate mouth movement with audio to determine who is     
+  speaking in each frame — completely bypasses the left/right position heuristic.
+
+  Problem 2: Shot/scene boundary detection
+
+  PySceneDetect python shot boundary detection
+  ffmpeg scene cut detection threshold
+  shot detection podcast video python
+  Segmenting the video into shots first means you can run detection per-shot rather than      
+  globally — eliminates cross-shot median contamination.
+
+  Problem 3: Face re-identification across shots
+
+  face re-identification video clips python insightface
+  face clustering video shots embeddings
+  DeepFace face clustering across frames
+  face tracking scene cuts re-identification
+  Groups faces by identity across the whole video regardless of position — the right primitive
+   for cut-style videos.
+
+  Problem 4: False positive suppression
+
+  YOLOv8 face detection false positive reduction confidence threshold
+  face detection neon sign false positive suppression
+  face landmark validation confidence filtering
+
+  Problem 5: Multi-face tracking within a shot
+
+  ByteTrack multi-object tracking faces video
+  DeepSORT face tracking python
+  face tracking occlusion handling video
+
+  ---
+  Priority order: I'd start with active speaker detection — if you know who's speaking in each
+   frame from audio, you don't need to solve re-ID, left/right assignment, or shot detection  
+  separately. It collapses multiple problems into one.

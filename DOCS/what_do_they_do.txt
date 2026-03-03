@@ -1,0 +1,322 @@
+=============================================================================
+AITHON LABS — WORKFLOW PIPELINE REFERENCE
+=============================================================================
+This file explains what each stage of the 13-stage processing pipeline does
+and which source files are responsible for each operation.
+
+Last updated: 2026-02-23
+=============================================================================
+
+─────────────────────────────────────────────────────────────────────────────
+PIPELINE OVERVIEW
+─────────────────────────────────────────────────────────────────────────────
+
+The pipeline processes a single source video through 13 ordered stages.
+Four of those stages are HUMAN review checkpoints — the workflow pauses and
+waits for user input before continuing. The other nine run automatically.
+
+Stage order:
+  INGEST → TRANSCRIBE → REVIEW_TRANSCRIPTION* → DETECT_FACES →
+  RECOMMEND_CLIPS → REVIEW_CLIPS* → GENERATE_HOOKS → GENERATE_CAPTIONS →
+  REVIEW_CONTENT* → RENDER_VARIANTS → REVIEW_OUTPUT* → EXPORT → COMPLETE
+
+  * = human review checkpoint (workflow pauses here)
+
+─────────────────────────────────────────────────────────────────────────────
+INFRASTRUCTURE — HOW THE PIPELINE RUNS
+─────────────────────────────────────────────────────────────────────────────
+
+backend/services/workflow/stages.py
+  Defines the STAGE_PIPELINE list of StageDefinition objects.
+  Each entry has a name (WorkflowStage enum) and a type (AUTO or HUMAN).
+  This is the single source of truth for stage ordering.
+
+backend/services/workflow/engine.py
+  The state machine. Owns functions:
+    create_workflow()     — creates Workflow + first WorkflowStep DB records
+    start_step()          — marks a step as "in_progress"
+    complete_step()       — marks a step as "completed"
+    advance()             — looks up the STAGE_PIPELINE, creates the next step
+    fail_step()           — marks a step as "failed"
+    submit_review()       — records human review data (does NOT advance the
+                            workflow — advancement is handled by task_runner)
+    get_workflow_status() — returns current stage + status
+
+backend/services/workflow/task_runner.py
+  Runs the AUTO stages in a loop. Key functions:
+    run_workflow(source_video_id, workflow_id, db)
+      — loops through stages, calls the registered processor for each AUTO
+        stage, pauses at HUMAN stages
+    resume_workflow(workflow_id, db)
+      — called after a human review is submitted; advances past the human
+        stage and continues the AUTO stages that follow
+    register_processor(stage)
+      — decorator used by each processor file to register itself
+
+backend/services/workflow/background.py
+  Wraps task_runner for use with FastAPI BackgroundTasks.
+  Uses asyncio.new_event_loop() + loop.run_until_complete() instead of
+  asyncio.run() for Windows compatibility.
+    start_workflow_background(background_tasks, source_video_id, workflow_id)
+    resume_workflow_background(background_tasks, workflow_id)
+    start_session_coordinator_background(background_tasks, session_id)
+
+─────────────────────────────────────────────────────────────────────────────
+STAGE 1 — INGEST  (AUTO)
+─────────────────────────────────────────────────────────────────────────────
+
+What it does:
+  Validates the uploaded video file and extracts technical metadata (duration,
+  resolution, fps, codec, file size) using ffprobe.  Stores the metadata on
+  the SourceVideo DB record.
+
+Key files:
+  backend/services/workflow/processors/ingest.py
+    — @register_processor(WorkflowStage.INGEST)
+    — calls extract_video_metadata() and saves results to SourceVideo columns
+      (width, height, duration, fps, codec, file_size)
+
+  backend/services/video/metadata.py
+    — extract_video_metadata(file_path) → dict (wraps nca/media_utils.py)
+
+  backend/nca/media_utils.py
+    — get_media_metadata(file_path) → dict
+    — runs ffprobe with -show_format -show_streams, parses JSON output
+
+─────────────────────────────────────────────────────────────────────────────
+STAGE 2 — TRANSCRIBE  (AUTO)
+─────────────────────────────────────────────────────────────────────────────
+
+What it does:
+  Extracts the audio track from the video and sends it to OpenAI Whisper for
+  transcription.  Saves the transcript as both a plain text file and an SRT
+  subtitle file.  Stores the file paths on the SourceVideo record.
+
+Key files:
+  backend/services/workflow/processors/transcribe.py
+    — @register_processor(WorkflowStage.TRANSCRIBE)
+    — extracts audio with AudioOperations().convert_to_wav()
+    — calls get_transcription_service().transcribe(audio_path)
+    — writes .txt and .srt files to the metadata/ folder
+    — logs AI credit usage via CreditMonitor(db).log_usage()
+
+  backend/services/ai/transcription.py
+    — OpenAI Whisper implementation of TranscriptionService ABC
+
+  backend/services/ai/provider_factory.py
+    — get_transcription_service() — returns correct implementation based on
+      settings.AI_TRANSCRIPTION_PROVIDER
+
+─────────────────────────────────────────────────────────────────────────────
+STAGE 3 — REVIEW_TRANSCRIPTION  (HUMAN ★)
+─────────────────────────────────────────────────────────────────────────────
+
+What it does:
+  Workflow pauses.  The user reviews the transcript in the UI, optionally
+  edits it, and submits an "approved" or "rejected" decision.
+
+Key files:
+  backend/api/workflows.py
+    — POST /api/workflows/{workflow_id}/review
+    — calls engine.submit_review(workflow_id, review_data, db)
+    — then calls resume_workflow_background() to advance and continue
+
+  frontend/src/pages/VideoPage.jsx
+    — TranscriptReview sub-component
+
+─────────────────────────────────────────────────────────────────────────────
+STAGE 4 — DETECT_FACES  (AUTO)
+─────────────────────────────────────────────────────────────────────────────
+
+What it does:
+  Samples frames from the video every 2 seconds (min 4, max 60 samples).
+  Runs YOLOv8n-face ONNX inference on each frame to detect faces and extract
+  facial landmarks.
+  Sorts faces left-to-right: speaker_a = leftmost, speaker_b = rightmost.
+  Builds a per-sample list, a video-wide summary (median positions), and a
+  list of time segments where the dominant face position is stable.
+  In N-speaker mode (`is_multi_speaker=1`), it also infers grid/tile bounds
+  for Zoom gallery layouts.
+  Saves everything to metadata/{video_id}_faces.json.
+
+Key files:
+  backend/services/workflow/processors/detect_faces.py
+    — @register_processor(WorkflowStage.DETECT_FACES)
+    — MIN_SPEAKER_SEPARATION_RATIO = 0.20 (validates speaker_b separation)
+    — _build_summary() — median-aggregates positions across all samples
+    — _build_segments() — groups samples into contiguous segments by
+      face-position stability.
+    — Output JSON structure:
+        {"samples": [...], "summary": {...}, "segments": [...], "tile_bounds": [...]}
+
+  backend/utils/face_detector.py
+    — detect_faces_in_frame(image_path) → FrameFaceDetectionResult
+    — Pure utility; uses onnxruntime + opencv
+
+  backend/utils/grid_inference.py
+    — infer_grid_and_tile_bounds() — infers Zoom grid layouts (e.g. 2x2)
+
+─────────────────────────────────────────────────────────────────────────────
+STAGE 5 — RECOMMEND_CLIPS  (AUTO)
+─────────────────────────────────────────────────────────────────────────────
+
+What it does:
+  Sends the full transcript to GPT-4o and asks it to recommend the most
+  engaging short-form clip segments. Creates Clip DB records for each.
+  Populates `speakers_detected` for each clip based on face data segments.
+
+Key files:
+  backend/services/workflow/processors/recommend_clips.py
+    — @register_processor(WorkflowStage.RECOMMEND_CLIPS)
+    — _get_clip_speakers_count() — finds max speakers in overlapping segments
+
+─────────────────────────────────────────────────────────────────────────────
+STAGE 6 — REVIEW_CLIPS  (HUMAN ★)
+─────────────────────────────────────────────────────────────────────────────
+
+What it does:
+  Workflow pauses. The user sees the list of AI-recommended clips.
+  For each clip, they can approve or reject it.
+
+Key files:
+  backend/api/clips.py
+    — PATCH /api/clips/{clip_id} — updates clip status
+
+  frontend/src/pages/VideoPage.jsx
+    — ClipSelectionReview sub-component
+
+─────────────────────────────────────────────────────────────────────────────
+STAGE 7 — GENERATE_HOOKS  (AUTO)
+─────────────────────────────────────────────────────────────────────────────
+
+What it does:
+  For each approved clip, sends the clip's transcript segment to GPT-4o and
+  generates a set of short-form hook variations.
+
+Key files:
+  backend/services/workflow/processors/generate_hooks.py
+
+─────────────────────────────────────────────────────────────────────────────
+STAGE 8 — GENERATE_CAPTIONS  (AUTO)
+─────────────────────────────────────────────────────────────────────────────
+
+What it does:
+  For each approved clip, generates styled captions from the clip's SRT
+  segment.
+
+Key files:
+  backend/services/workflow/processors/generate_captions.py
+
+─────────────────────────────────────────────────────────────────────────────
+STAGE 9 — REVIEW_CONTENT  (HUMAN ★)
+─────────────────────────────────────────────────────────────────────────────
+
+What it does:
+  Workflow pauses.  The user reviews and edits hooks and captions.
+
+Key files:
+  frontend/src/pages/VideoPage.jsx
+    — ContentReview sub-component
+
+─────────────────────────────────────────────────────────────────────────────
+STAGE 10 — RENDER_VARIANTS  (AUTO)
+─────────────────────────────────────────────────────────────────────────────
+
+What it does:
+  Renders multiple crop variants for every approved clip:
+  1. Standard variants: full_frame, vertical, square, speaker_a/b.
+  2. N-speaker mode: generates `speaker_N_vertical/square` for ALL speakers
+     using tile-scoped crops (grid isolation).
+  3. Dynamic Segmented Rendering: for all vertical/square variants, uses
+     per-segment crop windows if 2+ face segments overlap the clip.
+  4. Burns in captions with scaled font size based on crop height.
+  5. Extracts thumbnails and creates ClipVariant DB records.
+
+Key files:
+  backend/services/workflow/processors/render_variants.py
+    — @register_processor(WorkflowStage.RENDER_VARIANTS)
+    — _calculate_tile_scoped_crop() — scopes crops to inferred grid tiles
+    — _render_segmented_variant() — renders each segment with its own crop
+
+  backend/utils/crop_calculator.py
+    — calculate_crop() — horizontal centering on nose; vertical eye-anchoring
+
+  backend/services/video/captioner.py
+    — VideoCaptioner.add_captions() — burns SRT into video with scaled fonts
+
+─────────────────────────────────────────────────────────────────────────────
+STAGE 11 — REVIEW_OUTPUT  (HUMAN ★)
+─────────────────────────────────────────────────────────────────────────────
+
+What it does:
+  Workflow pauses.  The user sees all rendered clip variants.
+
+Key files:
+  frontend/src/pages/VideoPage.jsx
+    — OutputReview sub-component
+
+─────────────────────────────────────────────────────────────────────────────
+STAGE 12 — EXPORT  (AUTO)
+─────────────────────────────────────────────────────────────────────────────
+
+What it does:
+  Generates an FCPXML v1.11 file for DaVinci Resolve.
+  Track order: Full Frame → Vertical → Square → Speaker A → Speaker B.
+
+Key files:
+  backend/services/workflow/processors/export.py
+  backend/services/export/timeline_builder.py
+  backend/services/export/fcpxml_generator.py
+
+─────────────────────────────────────────────────────────────────────────────
+STAGE 13 — COMPLETE  (AUTO, terminal)
+─────────────────────────────────────────────────────────────────────────────
+
+What it does:
+  Marks the workflow as finished.
+
+─────────────────────────────────────────────────────────────────────────────
+REFACTORED VIDEO SERVICES (backend/services/video/)
+─────────────────────────────────────────────────────────────────────────────
+
+The system now uses a service layer to wrap low-level media operations:
+- metadata.py: Video metadata extraction
+- cropper.py: Cropping and scaling
+- cutter.py: Cutting segments
+- captioner.py: Burning captions/SRT
+- thumbnail.py: Extracting frames
+
+These services prefer the `nca/` operations when `PROCESSING_BACKEND=nca`.
+
+─────────────────────────────────────────────────────────────────────────────
+PHASE 2 — RECORDING SESSION PIPELINE (multi_cam / zoom_gallery)
+─────────────────────────────────────────────────────────────────────────────
+
+backend/services/workflow/session_coordinator.py
+  — coordinate_session(session_id, db)
+  — multi_cam mode: renders speaker variants from dedicated camera files.
+  — zoom_gallery mode: renders per-speaker variants for all discovered
+    speaker indices in a single Zoom recording.
+
+─────────────────────────────────────────────────────────────────────────────
+TESTING
+─────────────────────────────────────────────────────────────────────────────
+
+pytest tests/ -v  (Full suite)
+
+Key areas:
+- api/: Endpoint validation
+- workflow/: Engine and Stage logic
+- crop: CropParams and grid inference
+- export: FCPXML generation
+
+─────────────────────────────────────────────────────────────────────────────
+STANDALONE TEST SCRIPTS
+─────────────────────────────────────────────────────────────────────────────
+
+scripts/test_face_segments/detect.py  — Face detection testing
+scripts/test_face_segments/render.py  — Rendering pipeline testing
+
+=============================================================================
+END OF REFERENCE
+=============================================================================
